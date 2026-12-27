@@ -16,6 +16,11 @@ def _parked_storage_worker_thread(self, *args, **kwargs):
     self.storage_stop_event.wait()
 
 
+def _wait_for_shared_l3_frontier(controller) -> None:
+    if (store := get_controller_storage(controller)) is not None:
+        store.wait_for_offline_frontier()
+
+
 class C_HiCacheController(BaseHook):
     HOOK_CLASS_NAME = "HiCacheController"
     HOOK_MODULE_NAME = "sglang.srt.managers.cache_controller"
@@ -327,6 +332,7 @@ class C_HiCacheController(BaseHook):
             return result
 
         def wrapped_storage_hit_query(self, operator):
+            _wait_for_shared_l3_frontier(self)
             result = original_storage_hit_query(self, operator)
             # hash_value, storage_query_count = result
             req_stats = request_stats_manager.get_req_stats(operator.request_id)
@@ -417,6 +423,7 @@ class C_HybridCacheController(BaseHook):
             return result
 
         def wrapped_storage_hit_query(self, operator):
+            _wait_for_shared_l3_frontier(self)
             result = original_storage_hit_query(self, operator)
             req_stats = request_stats_manager.get_req_stats(operator.request_id)
             req_stats.recv_storage_hit_len = result[1]

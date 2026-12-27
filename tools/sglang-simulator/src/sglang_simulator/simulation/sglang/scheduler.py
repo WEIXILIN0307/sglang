@@ -781,6 +781,11 @@ class C_SchedulerHook(BaseHook):
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
                     )
                     StateManager.set_last_real_time_ts(now)
+            controller = getattr(
+                getattr(scheduler, "tree_cache", None), "cache_controller", None
+            )
+            if (store := get_controller_storage(controller)) is not None:
+                store.publish_offline_frontier()
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
@@ -1074,6 +1079,8 @@ class C_SchedulerHook(BaseHook):
                     store.on_offline_profile_stop()
             runner.simulation_ready_at = 0.0
             StateManager.reset()
+            if is_starting and store is not None:
+                store.on_offline_profile_start(output_dir)
             StateManager.set_last_flush_time_ts(time.time())
             request_stats_manager.reset()
             C_SchedulerHook.ITERATION_STATS.clear()

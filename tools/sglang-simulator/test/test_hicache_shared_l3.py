@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import subprocess
+import time
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang_simulator.dataset import GenericRequest
 from sglang_simulator.simulation.manager import ConfigManager, StateManager
 from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheController
 from sglang_simulator.simulation.sglang.hicache_storage import (
@@ -102,6 +105,31 @@ def _child_storage_worker(
                 reply_queue.put(("ok", store.clear()))
     finally:
         store.close()
+
+
+def _delayed_offline_writer(
+    storage_path: str,
+    cfg: HiCacheStorageConfig,
+    inst_dir: str,
+    ready_event: mp.Event,
+) -> None:
+    os.environ["SGLANG_SIMULATOR_OUTPUT_MODE"] = "OFFLINE"
+    store = MockHiCacheStorage(
+        storage_config=cfg, storage_path=storage_path, default_page_bytes=100
+    )
+    try:
+        StateManager.set_global_clock(0.10)
+        store.on_offline_profile_start(inst_dir)
+        ready_event.set()
+        time.sleep(0.05)
+        with store.scheduled_write(free_at=0.10, bandwidth=1000.0):
+            store.set("coord_page")
+        StateManager.set_global_clock(0.60)
+        store.publish_offline_frontier()
+        store.on_offline_profile_stop()
+    finally:
+        store.close()
+        StateManager.reset()
 
 
 def test_cross_process_live_visibility_and_clear(tmp_path: Path):
@@ -762,3 +790,136 @@ def test_offline_profile_flush_drains_final_batch_hicache_backups_before_reset(
         store.close()
         StateManager.reset()
         ConfigManager.reset_config_cache()
+
+
+def test_shared_l3_snapshot_and_restore_preserves_entries_and_lru_order(
+    tmp_path: Path,
+):
+    storage_path = str(tmp_path / "snapshot.db")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    store = MockHiCacheStorage(
+        cfg,
+        storage_path=storage_path,
+        max_capacity_bytes=200,
+        default_page_bytes=100,
+    )
+    try:
+        assert store.set("warm_0")
+        assert store.set("warm_1")
+        assert store.get("warm_0") is not None
+
+        snapshot = MockHiCacheStorage.snapshot_state(storage_path)
+
+        assert store.set("trial_0")
+        assert store.set("trial_1")
+        assert not store.exists("warm_0") and not store.exists("warm_1")
+
+        MockHiCacheStorage.restore_state(storage_path, snapshot)
+        assert store.exists("warm_0") and store.exists("warm_1")
+        assert not store.exists("trial_0") and not store.exists("trial_1")
+        assert store.get_used_bytes() == 200
+
+        assert store.set("round1_new")
+        assert store.exists("warm_0")
+        assert not store.exists("warm_1")
+        assert store.exists("round1_new")
+    finally:
+        store.close()
+
+
+def test_offline_pass_coordination_synchronizes_clocks_excludes_sleep_and_recovers_dead_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    storage_path = str(tmp_path / "frontier_sync.db")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    inst_writer = str(tmp_path / "inst_writer")
+    inst_reader = str(tmp_path / "inst_reader")
+    inst_dead = str(tmp_path / "inst_dead")
+
+    ctx = mp.get_context("fork")
+    ready_ev = ctx.Event()
+    writer_proc = ctx.Process(
+        target=_delayed_offline_writer,
+        args=(storage_path, cfg, inst_writer, ready_ev),
+    )
+
+    reader: MockHiCacheStorage | None = None
+    try:
+        with MockHiCacheStorage.offline_pass_coordination(
+            storage_path,
+            {inst_writer: 0.10, inst_reader: 0.50, inst_dead: 0.05},
+        ):
+            dead_proc = subprocess.Popen(["true"])
+            dead_proc.wait(timeout=5)
+            dead_pid = dead_proc.pid
+
+            writer_proc.start()
+            assert ready_ev.wait(timeout=10)
+
+            reader = MockHiCacheStorage(
+                cfg, storage_path=storage_path, default_page_bytes=100
+            )
+            reader._conn().execute(
+                "UPDATE hicache_clock_frontier SET owner_pid = ? WHERE instance_id = ?",
+                (dead_pid, str(Path(inst_dead).resolve())),
+            )
+
+            StateManager.set_global_clock(0.50)
+            reader.on_offline_profile_start(inst_reader)
+            tick_start = time.time()
+            StateManager.set_last_real_time_ts(tick_start)
+
+            reader.wait_for_offline_frontier(timeout_s=10.0)
+            after_wait = time.time()
+
+            assert reader.exists("coord_page")
+            assert StateManager._prediction_time_since_tick > 0.01
+            assert StateManager.elapsed_without_prediction(after_wait) < (
+                after_wait - tick_start
+            )
+            reader.on_offline_profile_stop()
+            writer_proc.join(timeout=10)
+            assert writer_proc.exitcode == 0
+    finally:
+        if writer_proc.is_alive():
+            writer_proc.terminate()
+            writer_proc.join(timeout=5)
+        if reader is not None:
+            reader.close()
+        StateManager.reset()
+
+
+def test_cluster_router_and_recorded_cluster_router_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator.cluster_bench_runner import (
+        ClusterRouter,
+        RecordedClusterRouter,
+    )
+
+    reqs = [
+        GenericRequest(
+            token_ids=[1, 2, 3],
+            input_length=3,
+            output_length=1,
+            extra_args={"rid": f"r{i}"},
+            custom_params={"created_time": i * 0.1},
+        )
+        for i in range(4)
+    ]
+
+    rr = ClusterRouter(policy="round_robin")
+    assert rr.assign(reqs, 2) == [0, 1, 0, 1]
+
+    p2 = ClusterRouter(policy="power_of_two", end_times={"r0": 1.0, "r1": 1.0})
+    assert len(set(p2.assign(reqs[:2], 2))) == 2
+
+    rec = RecordedClusterRouter({"r0": 1, "r1": 0, "r2": 1, "r3": 0})
+    assert rec.assign(reqs, 2) == [1, 0, 1, 0]
+
+    with pytest.raises(ValueError, match="Unsupported routing policy"):
+        ClusterRouter(policy="unknown")
+    with pytest.raises(ValueError, match="outside the instance pool"):
+        RecordedClusterRouter({"r0": 2}).assign(reqs[:1], 2)

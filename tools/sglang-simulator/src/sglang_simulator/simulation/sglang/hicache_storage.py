@@ -258,6 +258,9 @@ class MockHiCacheStorage(HiCacheStorage):
         self._explicit_capacity_bytes = max_capacity_bytes
         self._default_page_bytes = int(default_page_bytes)
         self._clock_fn = clock_fn
+        self._offline_coord_active = False
+        self._offline_instance_id: Optional[str] = None
+        self._last_published_clock = -1.0
         if mem_pool_host is not None:
             self.register_mem_pool_host(mem_pool_host)
 
@@ -337,13 +340,239 @@ class MockHiCacheStorage(HiCacheStorage):
         finally:
             self._local.write_schedule = prev
 
-    def on_offline_profile_stop(self) -> None:
+    @classmethod
+    @contextmanager
+    def offline_pass_coordination(
+        cls,
+        storage_path: Optional[str],
+        instance_initial_clocks: dict[str, float],
+    ):
+        if len(instance_initial_clocks) < 2:
+            yield
+            return
+
+        store = cls(storage_path=storage_path)
+        try:
+            conn = store._conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM hicache_clock_frontier")
+                conn.executemany(
+                    "INSERT INTO hicache_clock_frontier "
+                    "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+                    [
+                        (os.path.realpath(inst_id), float(init_clock))
+                        for inst_id, init_clock in instance_initial_clocks.items()
+                    ],
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            yield
+        finally:
+            conn = store._conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM hicache_clock_frontier")
+                conn.execute(
+                    "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                store.close()
+
+    @classmethod
+    def snapshot_state(
+        cls, storage_path: Optional[str] = None
+    ) -> tuple[list[tuple[str, int, float, int]], list[tuple[str, int]]]:
+        store = cls(storage_path=storage_path)
+        try:
+            conn = store._conn()
+            entries = conn.execute(
+                "SELECT storage_key, byte_size, ready_at, access_seq FROM hicache_entries"
+            ).fetchall()
+            meta = conn.execute("SELECT meta_key, int_val FROM hicache_meta").fetchall()
+            return entries, meta
+        finally:
+            store.close()
+
+    @classmethod
+    def restore_state(
+        cls,
+        storage_path: Optional[str],
+        snapshot: tuple[list[tuple[str, int, float, int]], list[tuple[str, int]]],
+    ) -> None:
+        entries, meta = snapshot
+        store = cls(storage_path=storage_path)
+        try:
+            conn = store._conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM hicache_entries")
+                conn.execute("DELETE FROM hicache_meta")
+                if entries:
+                    conn.executemany(
+                        "INSERT INTO hicache_entries "
+                        "(storage_key, byte_size, ready_at, access_seq) VALUES (?, ?, ?, ?)",
+                        entries,
+                    )
+                if meta:
+                    conn.executemany(
+                        "INSERT INTO hicache_meta (meta_key, int_val) VALUES (?, ?)",
+                        meta,
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            store.close()
+
+    @staticmethod
+    def _pid_is_alive(pid: int) -> bool:
+        if pid <= 0:
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def on_offline_profile_start(self, instance_id: str) -> None:
+        if Envs.simulation_mode() != "OFFLINE" or not is_pp_rank_zero():
+            return
+        norm_id = os.path.realpath(instance_id)
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            registered = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT instance_id FROM hicache_clock_frontier"
+                ).fetchall()
+            }
+            if len(registered) >= 2 and norm_id in registered:
+                now = self.current_clock()
+                conn.execute(
+                    "UPDATE hicache_clock_frontier "
+                    "SET clock = MAX(clock, ?), owner_pid = ?, finished = 0 "
+                    "WHERE instance_id = ?",
+                    (now, os.getpid(), norm_id),
+                )
+                row = conn.execute(
+                    "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
+                    (norm_id,),
+                ).fetchone()
+                self._offline_coord_active = True
+                self._offline_instance_id = norm_id
+                self._last_published_clock = float(row[0]) if row is not None else now
+            else:
+                self._offline_coord_active = False
+                self._offline_instance_id = None
+                self._last_published_clock = -1.0
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def publish_offline_frontier(self, clock: Optional[float] = None) -> None:
+        if not self._offline_coord_active or not is_pp_rank_zero():
+            return
+        now = self.current_clock() if clock is None else float(clock)
+        if now <= self._last_published_clock:
+            return
         conn = self._conn()
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
-                "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                "UPDATE hicache_clock_frontier "
+                "SET clock = MAX(clock, ?), owner_pid = ? WHERE instance_id = ?",
+                (now, os.getpid(), self._offline_instance_id),
             )
+            conn.execute("COMMIT")
+            self._last_published_clock = now
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def wait_for_offline_frontier(self, timeout_s: float = 60.0) -> None:
+        if not self._offline_coord_active or not is_pp_rank_zero():
+            return
+        query_clock = self.current_clock()
+        # Publish before waiting so wait edges satisfy P_sibling < query_clock <= P_self (acyclic).
+        self.publish_offline_frontier(query_clock)
+        conn = self._conn()
+        wait_start = time.time()
+        slept = False
+        sleep_s = 0.0005
+        try:
+            while True:
+                rows = conn.execute(
+                    "SELECT instance_id, clock, finished, owner_pid "
+                    "FROM hicache_clock_frontier "
+                    "WHERE instance_id != ? AND finished = 0",
+                    (self._offline_instance_id,),
+                ).fetchall()
+                if not rows:
+                    return
+                dead_ids = [
+                    inst_id
+                    for inst_id, _, _, pid in rows
+                    if int(pid) > 0 and not self._pid_is_alive(int(pid))
+                ]
+                if dead_ids:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        conn.executemany(
+                            "UPDATE hicache_clock_frontier SET finished = 1 WHERE instance_id = ?",
+                            [(inst_id,) for inst_id in dead_ids],
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                    dead_set = set(dead_ids)
+                    rows = [r for r in rows if r[0] not in dead_set]
+                if all(float(r[1]) >= query_clock - 1e-9 for r in rows):
+                    return
+                if time.time() - wait_start > timeout_s:
+                    logger.warning(
+                        "Timed out waiting for sibling OFFLINE L3 clock frontier at %.6fs; proceeding.",
+                        query_clock,
+                    )
+                    return
+                slept = True
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 1.5, 0.005)
+        finally:
+            if slept:
+                StateManager.record_prediction_time(time.time() - wait_start)
+
+    def on_offline_profile_stop(self) -> None:
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._offline_coord_active and self._offline_instance_id is not None:
+                conn.execute(
+                    "UPDATE hicache_clock_frontier SET finished = 1 WHERE instance_id = ?",
+                    (self._offline_instance_id,),
+                )
+                self._offline_coord_active = False
+                self._offline_instance_id = None
+                self._last_published_clock = -1.0
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM hicache_clock_frontier WHERE finished = 0"
+            ).fetchone()[0]
+            if int(remaining) == 0:
+                conn.execute(
+                    "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -478,6 +707,13 @@ class MockHiCacheStorage(HiCacheStorage):
             "CREATE TABLE IF NOT EXISTS hicache_meta ("
             "meta_key TEXT PRIMARY KEY, "
             "int_val INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS hicache_clock_frontier ("
+            "instance_id TEXT PRIMARY KEY, "
+            "clock REAL NOT NULL, "
+            "finished INTEGER NOT NULL DEFAULT 0, "
+            "owner_pid INTEGER NOT NULL DEFAULT 0)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_hicache_lru ON hicache_entries (access_seq)"
